@@ -1,0 +1,11 @@
+[package]
+name = "vortex"
+version = "0.1.0"
+authors = ["Vortex Team"]
+edition = "2021"
+
+[dependencies]
+tauri = { version = "2.6.2", features = ["api-all"] }
+
+[build-dependencies]
+tauri-build = { version = "2.6.2", features = [] }

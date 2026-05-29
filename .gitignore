@@ -1,0 +1,12 @@
+node_modules
+dist
+target
+.vscode
+.DS_Store
+.env
+.npmrc
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+.idea
+**/*.log

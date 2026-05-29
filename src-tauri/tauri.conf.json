@@ -1,0 +1,28 @@
+{
+  "productName": "Vortex",
+  "version": "0.1.0",
+  "identifier": "io.vortex.app",
+  "build": {
+    "beforeDevCommand": "npm install",
+    "beforeBuildCommand": "npm install",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Vortex",
+        "width": 1450,
+        "height": 930,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["msi"],
+    "resources": [],
+    "externalBin": []
+  }
+}
