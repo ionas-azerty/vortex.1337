@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
+import { invoke } from '@tauri-apps/api/tauri';
+import { open } from '@tauri-apps/api/dialog';
 
 type LogEntry = {
   id: number;
@@ -134,6 +136,7 @@ function App() {
   const [status, setStatus] = useState<'SECURE' | 'ANALYZING' | 'WARNING' | 'DETECTION ACTIVE' | 'IDLE'>('ANALYZING');
   const [phase, setPhase] = useState('Initialization');
   const [progress, setProgress] = useState(14);
+  const [scanning, setScanning] = useState(false);
   const [score, setScore] = useState(92);
   const [threatCount, setThreatCount] = useState(0);
   const [cpu, setCpu] = useState(12);
@@ -144,43 +147,49 @@ function App() {
   const phaseIndex = useRef(0);
 
   useEffect(() => {
+    if (!scanning) return;
+    phaseIndex.current = 0;
+    setProgress(0);
+    setScanSeconds(0);
+    setLogs(initialLogs);
+
     const interval = window.setInterval(() => {
       setScanSeconds((prev) => prev + 2);
       setProgress((previous) => {
-        if (previous >= 100) {
-          window.clearInterval(interval);
-          return 100;
-        }
-
         const entry = phaseSequence[Math.min(phaseIndex.current, phaseSequence.length - 1)];
-        if (entry) {
-          setPhase(entry.phase);
-          setStatus(entry.status as typeof status);
-          setScore(entry.score);
-          setCpu(entry.cpu);
-          setRam(entry.ram);
-          setThreatCount((current) => Math.min(8, current + entry.threatDelta));
+        if (!entry) return Math.min(previous + 5, 100);
 
-          const timestamp = `00:${String(scanSeconds + 2).padStart(2, '0')}`;
-          setLogs((existing) => [
-            ...existing,
-            ...entry.logs.map((item, index) => ({
-              id: existing.length + index + 1,
-              text: item.text,
-              type: item.type as LogEntry['type'],
-              timestamp
-            }))
-          ]);
-          phaseIndex.current = Math.min(phaseSequence.length - 1, phaseIndex.current + 1);
+        setPhase(entry.phase);
+        setStatus(entry.status as typeof status);
+        setScore(entry.score);
+        setCpu(entry.cpu);
+        setRam(entry.ram);
+        setThreatCount((current) => Math.min(999, current + entry.threatDelta));
+
+        const timestamp = `00:${String(scanSeconds + 2).padStart(2, '0')}`;
+        setLogs((existing) => [
+          ...existing,
+          ...entry.logs.map((item, index) => ({
+            id: existing.length + index + 1,
+            text: item.text,
+            type: item.type as LogEntry['type'],
+            timestamp
+          }))
+        ]);
+        phaseIndex.current = Math.min(phaseSequence.length - 1, phaseIndex.current + 1);
+
+        const nextProgress = Math.min(previous + entry.delta, 100);
+        if (nextProgress >= 100) {
+          window.clearInterval(interval);
+          setScanning(false);
         }
-
-        return Math.min(previous + entry.delta, 100);
+        return nextProgress;
       });
-    }, 1700);
+    }, 900);
 
     return () => window.clearInterval(interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [scanning]);
 
   useEffect(() => {
     if (logsRef.current) {
@@ -193,6 +202,190 @@ function App() {
     const circumference = 2 * Math.PI * 70;
     return circumference - (normalized / 100) * circumference;
   }, [score]);
+
+  // History persistence (localStorage)
+  const HISTORY_KEY = 'vortex_scan_history_v1';
+
+  const saveScanToHistory = () => {
+    try {
+      const historyRaw = localStorage.getItem(HISTORY_KEY) || '[]';
+      const history = JSON.parse(historyRaw) as any[];
+      const record = {
+        id: Date.now(),
+        date: new Date().toISOString(),
+        durationSeconds: scanSeconds,
+        score,
+        threatCount,
+        logs
+      };
+      history.unshift(record);
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(0, 50)));
+      return true;
+    } catch (e) {
+      // ignore
+      return false;
+    }
+  };
+
+  const clearHistory = () => {
+    localStorage.removeItem(HISTORY_KEY);
+  };
+
+  const loadHistory = () => {
+    try {
+      return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+    } catch (e) {
+      return [];
+    }
+  };
+
+  const handleStartStop = () => {
+    if (scanning) {
+      setScanning(false);
+    } else {
+      setScanning(true);
+    }
+  };
+
+  // History UI state
+  const [historyRecords, setHistoryRecords] = useState<any[]>([]);
+  const [selectedRecord, setSelectedRecord] = useState<any | null>(null);
+  const [processList, setProcessList] = useState<any[]>([]);
+  const [signatures, setSignatures] = useState<any[]>([]);
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+  const [fileHashResult, setFileHashResult] = useState<string | null>(null);
+  const [selectedProcess, setSelectedProcess] = useState<any | null>(null);
+
+  useEffect(() => {
+    if (activeTab === 'History') {
+      setHistoryRecords(loadHistory());
+      setSelectedRecord(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab]);
+
+  const deleteHistoryRecord = (id: number) => {
+    try {
+      const h = loadHistory().filter((r: any) => r.id !== id);
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(h));
+      setHistoryRecords(h);
+      setSelectedRecord(null);
+    } catch (e) {
+      // ignore
+    }
+  };
+
+  const viewHistoryRecord = (id: number) => {
+    const rec = loadHistory().find((r: any) => r.id === id);
+    if (rec) setSelectedRecord(rec);
+  };
+
+  const reopenHistoryRecord = (id: number) => {
+    const rec = loadHistory().find((r: any) => r.id === id);
+    if (!rec) return;
+    setLogs(rec.logs || []);
+    setScore(rec.score ?? 0);
+    setThreatCount(rec.threatCount ?? 0);
+    setScanSeconds(rec.durationSeconds ?? 0);
+    setProgress(100);
+    setActiveTab('Dashboard');
+  };
+
+  // Tauri commands
+  const doListProcesses = async () => {
+    try {
+      const procs = await invoke('list_processes') as any[];
+      setProcessList(procs.slice(0, 200));
+      setActiveTab('Detection Center');
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const doGetSystemInfo = async () => {
+    try {
+      const info = await invoke('get_system_info') as any;
+      setSignatures((s) => s); // noop to keep TS happy
+      // add a log entry
+      setLogs((l) => [...l, { id: l.length + 1, text: `Collected system info: ${info.name}`, type: 'info', timestamp: 'now' }]);
+      return info;
+    } catch (e) {
+      console.error(e);
+      return null;
+    }
+  };
+
+  const doExportReport = async () => {
+    try {
+      const report = {
+        generated: new Date().toISOString(),
+        system: await doGetSystemInfo(),
+        processes: processList,
+        signatures,
+        logs
+      };
+      const txt = JSON.stringify(report, null, 2);
+      // copy to clipboard
+      const { writeText } = await import('@tauri-apps/api/clipboard');
+      await writeText(txt);
+      setLogs((l) => [...l, { id: l.length + 1, text: 'Report copied to clipboard', type: 'info', timestamp: 'now' }]);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const doPickFileAndHash = async () => {
+    try {
+      const path = await open({ multiple: false, directory: false }) as string | string[] | null;
+      const picked = Array.isArray(path) ? path[0] : path;
+      if (!picked) return;
+      setSelectedFilePath(picked);
+      const h = await invoke('hash_file', { path: picked }) as string;
+      setFileHashResult(h);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const doSaveSignature = async (name?: string) => {
+    if (!selectedFilePath) return;
+    try {
+      await invoke('save_signature', { name: name || 'user-sig', path: selectedFilePath });
+      const list = await invoke('list_signatures') as any;
+      setSignatures(list || []);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const doLoadSignatures = async () => {
+    try {
+      const list = await invoke('list_signatures') as any;
+      setSignatures(list || []);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const doCheckAgainstDB = async () => {
+    if (!selectedFilePath) return;
+    try {
+      const res = await invoke('check_file_against_db', { path: selectedFilePath }) as any;
+      if (res) {
+        setLogs((l) => [
+          ...l,
+          { id: l.length + 1, text: `File matches signature: ${res.name}`, type: 'detection', timestamp: 'now' }
+        ]);
+      } else {
+        setLogs((l) => [
+          ...l,
+          { id: l.length + 1, text: `No signature match for ${selectedFilePath}`, type: 'verified', timestamp: 'now' }
+        ]);
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#050609] text-slate-100">
@@ -268,7 +461,29 @@ function App() {
               </div>
             </div>
 
-            <div ="scan-wavclassNamee rounded-full" />
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={handleStartStop}
+                className="rounded-full border border-cyan-400/20 bg-cyan-400/6 px-6 py-3 text-sm font-semibold text-cyan-200 hover:shadow-[0_0_40px_rgba(0,243,255,0.06)]"
+              >
+                {scanning ? 'Stop Scan' : 'Start Demo Scan'}
+              </button>
+              <button
+                type="button"
+                onClick={() => saveScanToHistory()}
+                className="rounded-xl border border-white/10 bg-white/3 px-4 py-2 text-sm text-slate-200"
+              >
+                Save Last Scan
+              </button>
+              <button
+                type="button"
+                onClick={() => clearHistory()}
+                className="rounded-xl border border-white/10 bg-white/3 px-4 py-2 text-sm text-slate-200"
+              >
+                Clear History
+              </button>
+            </div>
             <div className="mt-6 grid gap-6 xl:grid-cols-[1.1fr_0.9fr]">
               <div className="grid gap-6 xl:grid-cols-[1fr_0.95fr]">
                 <div className="glass-panel flex min-h-[320px] flex-col justify-between rounded-[2rem] border border-white/10 p-6 shadow-glow">
@@ -456,9 +671,212 @@ function App() {
                   </div>
                 </div>
               </div>
+              <div className="mt-4 flex flex-col gap-3">
+                <div className="flex items-center gap-2">
+                  <button onClick={doListProcesses} className="rounded-xl bg-cyan-500/10 px-3 py-1 text-sm text-cyan-200">List Processes</button>
+                  <button onClick={doPickFileAndHash} className="rounded-xl bg-white/5 px-3 py-1 text-sm text-slate-200">Pick File & Hash</button>
+                  <button onClick={() => doSaveSignature()} className="rounded-xl bg-emerald-500/10 px-3 py-1 text-sm text-emerald-200">Save Signature</button>
+                  <button onClick={doLoadSignatures} className="rounded-xl bg-white/5 px-3 py-1 text-sm text-slate-200">Load Signatures</button>
+                  <button onClick={doCheckAgainstDB} className="rounded-xl bg-rose-500/10 px-3 py-1 text-sm text-rose-300">Check Against DB</button>
+                </div>
+                <div className="text-xs text-slate-400">Selected file: {selectedFilePath ?? 'none'}</div>
+                <div className="text-xs text-slate-400">Last hash: {fileHashResult ?? '—'}</div>
+                {signatures.length > 0 && (
+                  <div className="mt-3 max-h-40 overflow-y-auto text-xs text-slate-200">
+                    <div className="text-sm text-slate-400">Signatures</div>
+                    {signatures.map((s: any, i: number) => (
+                      <div key={i} className="rounded-md bg-slate-900/40 p-2 mt-2">
+                        <div className="text-xs text-slate-400">{s.name} • {s.path}</div>
+                        <div className="text-xs break-all">{s.sha256}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {processList.length > 0 && (
+                  <div className="mt-3 max-h-40 overflow-y-auto text-xs text-slate-200">
+                    <div className="text-sm text-slate-400">Processes ({processList.length})</div>
+                    {processList.slice(0, 200).map((p: any) => (
+                      <div key={p.pid} className="rounded-md bg-slate-900/30 p-2 mt-2">
+                        <div className="text-sm font-medium text-white">{p.name} ({p.pid})</div>
+                        <div className="text-xs text-slate-400">{p.exe}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </section>
         </main>
+
+        {activeTab === 'History' && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
+            <div className="glass-panel w-full max-w-5xl rounded-2xl border border-white/10 p-6 shadow-glow">
+              <div className="flex items-center justify-between">
+                <h3 className="text-lg font-semibold text-white">Scan History</h3>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('Dashboard');
+                    }}
+                    className="rounded-full bg-white/5 px-3 py-1 text-sm text-slate-300"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-4 grid gap-4 lg:grid-cols-3">
+                <div className="col-span-2 space-y-3">
+                  {historyRecords.length === 0 ? (
+                    <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4 text-sm text-slate-300">No saved scans.</div>
+                  ) : (
+                    historyRecords.map((rec: any) => (
+                      <div key={rec.id} className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-slate-950/60 p-4">
+                        <div>
+                          <div className="text-sm text-slate-400">{new Date(rec.date).toLocaleString()}</div>
+                          <div className="mt-1 text-sm font-medium text-white">Score: {rec.score}% • Threats: {rec.threatCount}</div>
+                          <div className="text-xs text-slate-400">Duration: {formatTime(rec.durationSeconds || 0)}</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => viewHistoryRecord(rec.id)}
+                            className="rounded-lg bg-white/3 px-3 py-1 text-sm text-slate-200"
+                          >
+                            View
+                          </button>
+                          <button
+                            onClick={() => reopenHistoryRecord(rec.id)}
+                            className="rounded-lg bg-cyan-500/10 px-3 py-1 text-sm text-cyan-200"
+                          >
+                            Reopen
+                          </button>
+                          <button
+                            onClick={() => deleteHistoryRecord(rec.id)}
+                            className="rounded-lg bg-rose-500/10 px-3 py-1 text-sm text-rose-300"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div className="col-span-1 rounded-2xl border border-white/10 bg-slate-950/60 p-4">
+                  <div className="text-sm text-slate-400">Details</div>
+                  {selectedRecord ? (
+                    <div className="mt-3 space-y-3 text-sm text-slate-200">
+                      <div>Date: {new Date(selectedRecord.date).toLocaleString()}</div>
+                      <div>Score: {selectedRecord.score}%</div>
+                      <div>Threats: {selectedRecord.threatCount}</div>
+                      <div>Duration: {formatTime(selectedRecord.durationSeconds || 0)}</div>
+                      <div className="mt-2 max-h-48 overflow-y-auto space-y-2 pr-2 text-xs">
+                        {selectedRecord.logs?.map((l: any, i: number) => (
+                          <div key={i} className="rounded-md bg-black/30 p-2">
+                            <div className="text-xs text-slate-400">{l.timestamp} • {l.type}</div>
+                            <div className="text-sm text-slate-100">{l.text}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-3 text-sm text-slate-400">Select a scan to view details.</div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+        {activeTab === 'Detection Center' && (
+          <div className="fixed inset-0 z-50 flex items-start justify-center pt-16 bg-black/50 p-6">
+            <div className="glass-panel w-full max-w-6xl rounded-2xl border border-white/10 p-6 shadow-glow">
+              <div className="flex items-center justify-between">
+                <h3 className="text-lg font-semibold text-white">Detection Center — Processes</h3>
+                <div className="flex items-center gap-2">
+                  <button onClick={() => { setActiveTab('Dashboard'); }} className="rounded-full bg-white/5 px-3 py-1 text-sm text-slate-300">Close</button>
+                  <button onClick={doListProcesses} className="rounded-full bg-cyan-500/10 px-3 py-1 text-sm text-cyan-200">Refresh</button>
+                  <button onClick={doExportReport} className="rounded-full bg-emerald-500/10 px-3 py-1 text-sm text-emerald-200">Export</button>
+                </div>
+              </div>
+
+              <div className="mt-4 max-h-[70vh] overflow-y-auto">
+                {processList.length === 0 ? (
+                  <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4 text-sm text-slate-300">No processes loaded. Click Refresh.</div>
+                ) : (
+                  <div className="grid gap-2">
+                    {processList.map((p: any) => (
+                      <div key={p.pid} className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-slate-950/60 p-3">
+                        <div>
+                          <div className="text-sm font-medium text-white">{p.name} ({p.pid})</div>
+                          <div className="text-xs text-slate-400">{p.exe}</div>
+                          <div className="text-xs text-slate-400">CPU: {p.cpu?.toFixed?.(1) ?? p.cpu}% • Memory: {p.memory}</div>
+                          <div className="text-xs text-slate-400">Cmd: {Array.isArray(p.cmd) ? p.cmd.join(' ') : ''}</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => {
+                              setLogs((l) => [...l, { id: l.length + 1, text: `Inspected process ${p.name} (${p.pid})`, type: 'info', timestamp: 'now' }]);
+                              setSelectedProcess(p);
+                            }}
+                            className="rounded-lg bg-white/3 px-3 py-1 text-sm text-slate-200"
+                          >
+                            Inspect
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+        {selectedProcess && (
+          <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/70 p-6">
+            <div className="glass-panel w-full max-w-3xl rounded-2xl border border-white/10 p-6 shadow-glow">
+              <div className="flex items-center justify-between">
+                <h3 className="text-lg font-semibold text-white">Process Inspector — {selectedProcess.name} ({selectedProcess.pid})</h3>
+                <div className="flex items-center gap-2">
+                  <button onClick={() => setSelectedProcess(null)} className="rounded-full bg-white/5 px-3 py-1 text-sm text-slate-300">Close</button>
+                  <button
+                    onClick={async () => {
+                      const txt = JSON.stringify(selectedProcess, null, 2);
+                      const { writeText } = await import('@tauri-apps/api/clipboard');
+                      await writeText(txt);
+                      setLogs((l) => [...l, { id: l.length + 1, text: `Exported process ${selectedProcess.name}`, type: 'info', timestamp: 'now' }]);
+                    }}
+                    className="rounded-full bg-emerald-500/10 px-3 py-1 text-sm text-emerald-200"
+                  >
+                    Export
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-4 space-y-3 text-sm text-slate-200">
+                <div>PID: {selectedProcess.pid}</div>
+                <div>Parent: {selectedProcess.parent ?? '—'}</div>
+                <div>Started: {selectedProcess.start_time ?? '—'}</div>
+                <div className="break-all">Exe: {selectedProcess.exe}</div>
+                <div className="break-all">Cmd: {Array.isArray(selectedProcess.cmd) ? selectedProcess.cmd.join(' ') : selectedProcess.cmd}</div>
+                <div>CPU: {selectedProcess.cpu}% • Memory: {selectedProcess.memory}</div>
+
+                <div className="mt-3">
+                  <div className="text-sm text-slate-400">Modules</div>
+                  {selectedProcess.modules && selectedProcess.modules.length > 0 ? (
+                    <div className="mt-2 max-h-40 overflow-y-auto text-xs text-slate-200">
+                      {selectedProcess.modules.map((m: any, i: number) => (
+                        <div key={i} className="rounded-md bg-slate-900/40 p-2 mt-2 break-all">{m}</div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="mt-2 text-xs text-slate-400">No module list available.</div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
